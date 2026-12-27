@@ -1,0 +1,11 @@
+[Unit]
+Description=alibi-viewer (web file browser with git diff)
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 /root/alibi-viewer/server.py /root/ThePriceOfAnAlibi --port 8765
+Restart=on-failure
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target

@@ -70,6 +70,7 @@
       <div class="tools">
         <label class="chk"><input type="checkbox" id="onlyChanged"> только изменённые</label>
         <button id="commitBtn" title="git add -A && git commit">Коммит</button>
+        <button id="logoutBtn" title="Завершить сессию в этом браузере" style="display:none">Выйти</button>
       </div>
     </header>
     <div id="tree"></div>
@@ -120,6 +121,7 @@ async function api(url, body) {
     method: "POST", headers: { "Content-Type": "application/json", "X-Alibi": "1" },
     body: JSON.stringify(body) };
   const r = await fetch(url, opt);
+  if (r.status === 401) { if (!isDirty()) location.reload(); else showBanner("Сессия истекла. Скопируйте правки и войдите заново."); throw new Error("Сессия истекла"); }
   const j = await r.json().catch(() => ({ error: "HTTP " + r.status }));
   if (!r.ok || j.error) throw Object.assign(new Error(j.error || ("HTTP " + r.status)), { status: r.status });
   return j;
@@ -208,6 +210,7 @@ async function refreshTree() {
     firstLoad = false; LS.setItem("openDirs", JSON.stringify([...openDirs]));
   }
   state.repo = j.repo;
+  $("logoutBtn").style.display = j.auth ? "" : "none";
   if (key !== state.treeKey) { state.treeKey = key; state.tree = buildTree(j.files, j.status); renderTree(); }
   // файл изменён на диске кем-то другим (например, Claude)?
   if (state.path && !state.deleted) {
@@ -333,6 +336,9 @@ require(["vs/editor/editor.main"], () => {
 
   $("saveBtn").onclick = save;
   $("commitBtn").onclick = commit;
+  $("logoutBtn").onclick = async () => { if (isDirty() && !confirm("Есть несохранённые правки. Выйти?")) return;
+    window.onbeforeunload = null; state.saved = model ? model.getValue() : ""; 
+    await fetch("/api/logout", { method: "POST", headers: { "X-Alibi": "1" } }); location.reload(); };
   $("reloadBtn").onclick = () => loadContent(true);
   $("onlyChanged").checked = LS.getItem("only") === "1";
   $("onlyChanged").onchange = e => { LS.setItem("only", e.target.checked ? "1" : "0"); renderTree(); };

@@ -3,16 +3,23 @@
 
 Запуск:  python3 server.py /path/to/project [--port 8765] [--host 127.0.0.1]
 Только стандартная библиотека Python. Редактор (Monaco) грузится в браузер с CDN.
+
+С --host не на localhost сервер работает по HTTPS и пускает только по
+одноразовой ссылке из `ssh host alibi-login` (см. auth.py).
 """
 import argparse
 import json
 import os
+import ssl
 import subprocess
 import sys
 from http import HTTPStatus
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+
+import auth
 
 HERE = Path(__file__).resolve().parent
 INDEX = HERE / "static" / "index.html"
@@ -21,6 +28,16 @@ MAX_FILE = 5 * 1024 * 1024
 
 ROOT: Path = Path(".")
 ALLOWED_HOSTS: set = set()
+AUTH = False
+LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+
+LOGIN_PAGE = """<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8"><title>alibi-viewer</title>
+<style>body{background:#1e1e1e;color:#ccc;font:15px/1.5 -apple-system,Segoe UI,Ubuntu,sans-serif;
+display:flex;align-items:center;justify-content:center;height:100vh;margin:0}
+div{max-width:560px;padding:24px}code{background:#333;padding:2px 6px;border-radius:3px}</style></head>
+<body><div><h2>Нужен вход</h2><p>%s</p><p>Выполните на своём компьютере:</p>
+<p><code>ssh root@&lt;хост&gt; alibi-login</code></p>
+<p>и откройте ссылку, которую команда напечатает. Ссылка одноразовая и действует 5 минут.</p></div></body></html>"""
 
 
 def git(*args, check=False, input_text=None):
@@ -107,8 +124,64 @@ def read_text(p: Path):
 class Handler(BaseHTTPRequestHandler):
     server_version = "alibi-viewer"
 
+    timeout = 60
+
     def log_message(self, fmt, *args):
         pass
+
+    def end_headers(self):
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if AUTH:
+            self.send_header("Strict-Transport-Security", "max-age=31536000")
+        super().end_headers()
+
+    def cookie(self):
+        c = SimpleCookie()
+        try:
+            c.load(self.headers.get("Cookie") or "")
+        except Exception:  # noqa: BLE001
+            return ""
+        m = c.get(auth.COOKIE)
+        return m.value if m else ""
+
+    def send_html(self, html, status=HTTPStatus.OK, headers=()):
+        body = html.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in headers:
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def authed(self, path):
+        """True, если можно продолжать; иначе ответ уже отправлен."""
+        if not AUTH:
+            return True
+        if path == "/login":
+            q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+            if not auth.consume_login_token(q.get("t", "")):
+                self.send_html(LOGIN_PAGE % "Ссылка недействительна: она уже использована или устарела.",
+                               HTTPStatus.FORBIDDEN)
+                return False
+            s = auth.new_session()
+            # Не 303: переход из терминала считается межсайтовым, и Strict-cookie на редиректе
+            # браузер может не отправить. Переход скриптом со своей страницы — уже same-site.
+            self.send_html('<!DOCTYPE html><meta charset="utf-8"><title>alibi-viewer</title>'
+                           '<script>location.replace("/")</script><a href="/">Открыть</a>',
+                           headers=[("Set-Cookie", f"{auth.COOKIE}={s}; Path=/; HttpOnly; Secure; "
+                                                   f"SameSite=Strict; Max-Age={auth.SESSION_TTL}")])
+            return False
+        if auth.check_session(self.cookie()):
+            return True
+        if path == "/":
+            self.send_html(LOGIN_PAGE % "Вы не вошли или сессия истекла.", HTTPStatus.UNAUTHORIZED)
+        else:
+            self.fail("unauthorized", HTTPStatus.UNAUTHORIZED)
+        return False
 
     # --- helpers ---
     def send_json(self, obj, status=HTTPStatus.OK):
@@ -124,6 +197,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({"error": msg}, status)
 
     def host_ok(self):
+        if AUTH:  # с входом по сессии DNS rebinding не страшен: cookie чужому домену не уйдёт
+            return True
         # Защита от DNS rebinding: принимаем только обращения к localhost.
         host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
         if host not in ALLOWED_HOSTS:
@@ -142,6 +217,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self.host_ok():
             return
         url = urlparse(self.path)
+        if not self.authed(url.path):
+            return
         q = {k: v[0] for k, v in parse_qs(url.query).items()}
         try:
             if url.path == "/":
@@ -156,6 +233,7 @@ class Handler(BaseHTTPRequestHandler):
                 repo = is_repo()
                 branch = git("branch", "--show-current").stdout.strip() if repo else ""
                 self.send_json({
+                    "auth": AUTH,
                     "root": ROOT.name,
                     "repo": repo,
                     "branch": branch,
@@ -190,8 +268,18 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("X-Alibi") != "1":
             return self.fail("missing header", HTTPStatus.FORBIDDEN)
         url = urlparse(self.path)
+        if not self.authed(url.path):
+            return
         try:
             data = self.read_body()
+            if url.path == "/api/logout":
+                auth.drop_session(self.cookie())
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Set-Cookie", f"{auth.COOKIE}=; Path=/; HttpOnly; Secure; "
+                                               "SameSite=Strict; Max-Age=0")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             if url.path == "/api/file":
                 p = safe_path(data.get("path", ""))
                 expected = data.get("mtime")
@@ -223,13 +311,34 @@ class Handler(BaseHTTPRequestHandler):
             self.fail(f"{type(e).__name__}: {e}", HTTPStatus.INTERNAL_SERVER_ERROR)
 
 
+class TLSServer(ThreadingHTTPServer):
+    """TLS-рукопожатие выполняется в потоке запроса, а не в accept()."""
+    daemon_threads = True
+
+    def __init__(self, addr, handler, ctx):
+        self.ctx = ctx
+        super().__init__(addr, handler)
+
+    def finish_request(self, request, client_address):
+        request.settimeout(30)
+        try:
+            request = self.ctx.wrap_socket(request, server_side=True)
+        except (ssl.SSLError, OSError):
+            request.close()
+            return
+        super().finish_request(request, client_address)
+
+
 def main():
-    global ROOT, ALLOWED_HOSTS
+    global ROOT, ALLOWED_HOSTS, AUTH
     ap = argparse.ArgumentParser(description="Веб-просмотрщик проекта с git diff")
     ap.add_argument("project", help="папка проекта")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--host", default="127.0.0.1",
-                    help="адрес для прослушивания (по умолчанию только localhost)")
+                    help="адрес для прослушивания (по умолчанию только localhost); "
+                         "любой другой включает HTTPS и вход через alibi-login")
+    ap.add_argument("--public-host", default="",
+                    help="адрес для ссылок alibi-login (по умолчанию тот, на который зашли по ssh)")
     args = ap.parse_args()
 
     ROOT = Path(args.project).resolve()
@@ -237,9 +346,23 @@ def main():
         sys.exit(f"Нет такой папки: {ROOT}")
     ALLOWED_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
-    srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    AUTH = args.host not in LOOPBACK
+    runtime = {"port": args.port, "auth": AUTH, "public_host": args.public_host}
+    if AUTH:
+        auth.ensure_cert()
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(auth.CERT, auth.KEY)
+        srv = TLSServer((args.host, args.port), Handler, ctx)
+        runtime["fingerprint"] = auth.cert_fingerprint()
+        auth.cleanup()
+    else:
+        srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    auth.write_runtime(runtime)
+    scheme = "https" if AUTH else "http"
     print(f"alibi-viewer: {ROOT}")
-    print(f"http://localhost:{args.port}  (слушаю {args.host}:{args.port})", flush=True)
+    print(f"{scheme}://{args.host}:{args.port}" + ("  (вход: ssh <хост> alibi-login)" if AUTH else ""),
+          flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

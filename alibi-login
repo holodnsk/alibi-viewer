@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""Выдать одноразовую ссылку для входа в alibi-viewer.
+
+С локальной машины:   ssh root@host alibi-login
+Отозвать все сессии:  ssh root@host alibi-login --revoke-all
+"""
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import auth  # noqa: E402
+
+
+def public_host(rt):
+    if rt.get("public_host"):
+        return rt["public_host"]
+    conn = os.environ.get("SSH_CONNECTION", "").split()
+    if len(conn) == 4:
+        return conn[2]  # адрес хоста, на который вы зашли по ssh
+    return "localhost"
+
+
+def main():
+    if "--revoke-all" in sys.argv:
+        print(f"Отозвано сессий: {auth.revoke_all()}")
+        return
+    rt = auth.read_runtime()
+    if not rt.get("auth"):
+        sys.exit("alibi-viewer запущен без входа (только localhost) или не запущен.")
+    host = public_host(rt)
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = rt.get("port", 8765)
+    token = auth.new_login_token()
+    print(f"https://{host}:{port}/login?t={token}")
+    print(f"Ссылка одноразовая, действует {auth.TOKEN_TTL // 60} мин. "
+          f"Сессия в браузере — {auth.SESSION_TTL // 86400} дней.", file=sys.stderr)
+    if rt.get("fingerprint"):
+        print(f"SHA-256 сертификата: {rt['fingerprint']}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
